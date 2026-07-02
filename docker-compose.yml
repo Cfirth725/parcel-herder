@@ -1,0 +1,25 @@
+services:
+  app:
+    build: .
+    container_name: parcel-herder
+    restart: always
+    # Automatically loads your local .env file into the container's environment memory
+    env_file:
+      - .env
+    environment:
+      # Instructs your Go binary to write its SQLite file to our mounted volume directory
+      - DB_PATH=/root/data/parcel_herder.db
+    ports:
+      # Format: [HOST PORT FROM .env] : [INTERNAL CONTAINER PORT FROM GO APPS]
+      # We map your custom dynamic port to port 8080 because that's what srv.Start(appPort) reads
+      - "${PORT}:${PORT}"
+    volumes:
+      # Maps your local DB_PATH file directly to the container's persistent data folder
+      # This ensures that even if the container is destroyed, your data is completely safe on your disk!
+      - ./${DB_PATH}:/root/data/parcel_herder.db
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:${PORT}/"]
+      interval: "30s"
+      timeout: "10s"
+      retries: 3
+      start_period: "15s"

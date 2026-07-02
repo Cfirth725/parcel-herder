@@ -1,0 +1,20 @@
+# Local Environment Configuration and Secrets
+.env
+.git
+.gitignore
+
+# Go Build Artifacts and Binary Dumps
+bin/
+obj/
+*.exe
+*.test
+__debug_bin
+
+# Persistent Storage Modules
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# OS-Specific Cache Substructures
+.DS_Store
