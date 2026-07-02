@@ -13,8 +13,14 @@ import (
 	"github.com/joho/godotenv"
 )
 
-// main initializes the application state, executes multi-tenant mailbox sync loops,
-// and launches the local HTTP dashboard server.
+// TargetAccount encapsulates user authentication credentials for dynamic stream mapping.
+type TargetAccount struct {
+	Email    string
+	Password string
+}
+
+// main initializes application components, schedules background tickers,
+// provisions configured accounts, and mounts real-time IMAP stream workers.
 func main() {
 	if err := godotenv.Load(); err != nil {
 		log.Println("[WARN] No .env file found, defaulting to system environment variables")
@@ -28,46 +34,59 @@ func main() {
 	database := db.InitDB(dbPath)
 
 	imapServer := os.Getenv("YAHOO_IMAP_SERVER")
-	envEmail1 := os.Getenv("USER_1_EMAIL")
-	envEmail2 := os.Getenv("USER_2_EMAIL")
-	imapPassword1 := os.Getenv("YAHOO_PASSWORD_1")
-	imapPassword2 := os.Getenv("YAHOO_PASSWORD_2")
-
-	if imapServer == "" || envEmail1 == "" || envEmail2 == "" || imapPassword1 == "" || imapPassword2 == "" {
-		log.Fatalf("[ERROR] Required configurations missing from local runtime environment")
+	if imapServer == "" {
+		log.Fatalf("[CRITICAL] Configuration Failure: YAHOO_IMAP_SERVER variable is missing or blank")
 	}
 
-	id1, err := db.CreateAccount(database, envEmail1)
-	if err != nil {
-		log.Fatalf("[ERROR] Failed to provision User 1: %v", err)
-	}
-	log.Printf("[SECURE] Secure Blind Index Account mapped successfully [Internal ID: %d]", id1)
+	// Pipeline infrastructure array dynamically allocated based on runtime environment state
+	var targets []TargetAccount
 
-	id2, err := db.CreateAccount(database, envEmail2)
-	if err != nil {
-		log.Fatalf("[ERROR] Failed to provision User 2: %v", err)
-	}
-	log.Printf("[SECURE] Secure Blind Index Account mapped successfully [Internal ID: %d]", id2)
-
-	log.Println("[INIT] Parcel Herder database architecture is live, secure, and cleanly mapped!")
-
-	targets := []struct {
-		email    string
-		password string
-	}{
-		{email: envEmail1, password: imapPassword1},
-		{email: envEmail2, password: imapPassword2},
-	}
-
-	log.Println("[SYNC] Kicking off network synchronization sequence...")
-	for _, target := range targets {
-		err = scraper.FetchAndProcessMailboxes(imapServer, target.email, target.password, database)
+	// Conditionally validate and append User 1 stream configurations
+	email1 := os.Getenv("USER_1_EMAIL")
+	pass1 := os.Getenv("YAHOO_PASSWORD_1")
+	if email1 != "" && pass1 != "" {
+		id1, err := db.CreateAccount(database, email1)
 		if err != nil {
-			log.Printf("[WARN] IMAP Stream Notification for %s: %v", target.email, err)
+			log.Fatalf("[ERROR] Failed to provision User 1: %v", err)
 		}
+		log.Printf("[SECURE] Secure Blind Index Account mapped successfully [Internal ID: %d]", id1)
+		targets = append(targets, TargetAccount{Email: email1, Password: pass1})
 	}
 
-	log.Println("All synchronization routines finalized!")
+	// Conditionally validate and append User 2 stream configurations
+	email2 := os.Getenv("USER_2_EMAIL")
+	pass2 := os.Getenv("YAHOO_PASSWORD_2")
+	if email2 != "" && pass2 != "" {
+		id2, err := db.CreateAccount(database, email2)
+		if err != nil {
+			log.Fatalf("[ERROR] Failed to provision User 2: %v", err)
+		}
+		log.Printf("[SECURE] Secure Blind Index Account mapped successfully [Internal ID: %d]", id2)
+		targets = append(targets, TargetAccount{Email: email2, Password: pass2})
+	}
+
+	// Defensive Guardrail: Terminate runtime early if zero valid profiles are active
+	if len(targets) == 0 {
+		log.Fatalf("[ERROR] Core Execution Stalled: No active user accounts were configured in the environment")
+	}
+
+	log.Printf("[INIT] Database architecture mounted. %d active real-time profiles active.", len(targets))
+
+	// --- Real-Time Logistics Event Backend Streaming Daemon (IMAP IDLE) ---
+	log.Println("[SYNC] Initializing real-time persistent streaming loops...")
+	for _, target := range targets {
+		t := target // Explicit local re-allocation ensures closure isolation safety across concurrent boundaries
+		go func() {
+			for {
+				err := scraper.StartRealtimeLogisticsListener(imapServer, t.Email, t.Password, database)
+				if err != nil {
+					log.Printf("[FATAL FAILURE] Real-time IMAP stream disconnected for %s: %v", t.Email, err)
+					log.Printf("[RECOVERY] Attempting socket stream reconnection for %s in 10 seconds...", t.Email)
+					time.Sleep(10 * time.Second)
+				}
+			}
+		}()
+	}
 
 	appPort := os.Getenv("PORT")
 	if appPort == "" {
@@ -78,27 +97,24 @@ func main() {
 	srv.StartArchivingCron(12 * time.Hour)
 	srv.StartShortfallTicker(10 * time.Minute)
 
-	// --- Graceful Shutdown Logic ---
+	// --- Graceful Shutdown Management System ---
 	shutdownChan := make(chan os.Signal, 1)
 	signal.Notify(shutdownChan, os.Interrupt, syscall.SIGTERM)
 
-	// Run the HTTP server inside its own concurrent goroutine so it doesn't block main
 	go func() {
 		srv.Start(appPort)
 	}()
 
-	// Main execution thread blocks right here waiting for you to press Ctrl+C
 	<-shutdownChan
 	log.Println("\n[SHUTDOWN] Intercepted termination signal. Initiating graceful fallback...")
 
-	// Force an SQLite checkpoint to flush the WAL and SHM journal data to the primary disk block
-	log.Println("[SHUTDOWN] Executing checkpoint to flush WAL files...")
-	_, err = database.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+	// Force an SQLite checkpoint to flush WAL and SHM memory caches cleanly to physical disk storage
+	log.Println("[SHUTDOWN] Executing structural checkpoint to flush WAL log layers...")
+	_, err := database.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 	if err != nil {
 		log.Printf("[ERROR] Failed to checkpoint WAL log layers: %v", err)
 	}
 
-	// Safely close the database pool connections exclusively here
 	log.Println("[SHUTDOWN] Severing thread-safe connection pools...")
 	if err := database.Close(); err != nil {
 		log.Printf("[ERROR] Database closure failed: %v", err)

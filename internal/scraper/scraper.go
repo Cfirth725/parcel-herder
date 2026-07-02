@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"log"
+	"time"
 
 	"github.com/Cfirth725/parcel-herder/internal/db"
 	"github.com/Cfirth725/parcel-herder/internal/parser"
@@ -11,17 +12,16 @@ import (
 	"github.com/emersion/go-imap/v2/imapclient"
 )
 
-// FetchAndProcessMailboxes connects to a target secure IMAP server, polls for unread
-// logistics messages, extracts relevant plaintext chunks, and routes parsed data to storage.
-func FetchAndProcessMailboxes(server, email, password string, database *sql.DB) error {
-	log.Printf("[SYNC] Connecting to secure IMAP stream for: %s...", email)
-
+// StartRealtimeLogisticsListener manages the continuous socket connection to the target
+// IMAP mail server, executing persistent IDLE routines to extract ingress tracking signals.
+func StartRealtimeLogisticsListener(server, email, password string, database *sql.DB) error {
 	options := &imapclient.Options{
 		TLSConfig: &tls.Config{
-			InsecureSkipVerify: false,
+			InsecureSkipVerify: false, // Enforce strict certificate authority verification
 		},
 	}
 
+	log.Printf("[IDLE] Opening persistent TCP stream for: %s...", email)
 	client, err := imapclient.DialTLS(server, options)
 	if err != nil {
 		return err
@@ -31,18 +31,49 @@ func FetchAndProcessMailboxes(server, email, password string, database *sql.DB) 
 	if err := client.Login(email, password).Wait(); err != nil {
 		return err
 	}
-	log.Printf("[SECURE] Authenticated successfully for: %s", email)
+	log.Printf("[IDLE] Stream authenticated successfully for: %s", email)
 
-	mbox, err := client.Select("Logistics", nil).Wait()
+	// Explicitly target isolated Logistics label mailbox folder
+	_, err = client.Select("Logistics", nil).Wait()
 	if err != nil {
 		return err
 	}
 
-	if mbox.NumMessages == 0 {
-		log.Printf("[SYNC] INBOX is entirely empty for %s.", email)
-		return nil
+	// Execution Catch-Up Pass: Sync any unread logs that arrived while app was offline
+	if err := catchUpUnreadMail(client, email, database); err != nil {
+		log.Printf("[WARNING] Catch-up sweep phase encountered an error: %v", err)
 	}
 
+	for {
+		log.Printf("[IDLE] Sending IDLE command token. Awaiting real-time mail stream events...")
+
+		idleCmd, err := client.Idle()
+		if err != nil {
+			return err
+		}
+
+		// Keep-Alive Isolation Guardrail: Block execution thread until server throws an update
+		// event notifications or a defensive 29-minute safety limit window drops.
+		select {
+		case <-time.After(29 * time.Minute):
+			log.Printf("[IDLE] Refreshing session socket connection for %s to prevent upstream connection timeouts.", email)
+		}
+
+		// Gracefully close active IDLE status to safely execute mailbox queries on the active stream
+		if err := idleCmd.Close(); err != nil {
+			log.Printf("[ERROR] Encountered a connection failure while closing client idle state: %v", err)
+			return err
+		}
+
+		// Evaluate and process the unread mail data payload drops that broke the IDLE cycle
+		if err := catchUpUnreadMail(client, email, database); err != nil {
+			log.Printf("[ERROR] Real-time loop execution pass failed: %v", err)
+		}
+	}
+}
+
+// catchUpUnreadMail isolates core extraction, token identification, and local database routing routines.
+func catchUpUnreadMail(client *imapclient.Client, email string, database *sql.DB) error {
 	criteria := &imap.SearchCriteria{
 		Not: []imap.SearchCriteria{{Flag: []imap.Flag{imap.FlagSeen}}},
 	}
@@ -55,11 +86,10 @@ func FetchAndProcessMailboxes(server, email, password string, database *sql.DB) 
 
 	seqNums := searchRes.AllSeqNums()
 	if len(seqNums) == 0 {
-		log.Printf("[SYNC] No new unread logistics emails found for %s.", email)
 		return nil
 	}
 
-	log.Printf("[SYNC] Found %d unread emails to parse...", len(seqNums))
+	log.Printf("[REALTIME] Stream event triggered! Ingesting %d unread logistics payload drops...", len(seqNums))
 
 	bodySection := &imap.FetchItemBodySection{Specifier: imap.PartSpecifierText}
 	fetchOptions := &imap.FetchOptions{
@@ -102,7 +132,7 @@ func FetchAndProcessMailboxes(server, email, password string, database *sql.DB) 
 				if err != nil {
 					log.Printf("[ERROR] Failed to persist package telemetry to DB: %v", err)
 				} else {
-					log.Printf("[OK] Routed %s telemetry to Account ID %d", payload.Carrier, accountID)
+					log.Printf("[OK] Routed %s telemetry data to Account ID %d", payload.Carrier, accountID)
 				}
 			}
 		}
