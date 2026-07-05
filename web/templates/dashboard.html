@@ -95,6 +95,13 @@
                                 </form>
                             {{ end }}
 
+                            {{ if ne .UrgencyClass "urgency-today" }}
+                                <form action="/package/speedup" method="POST" style="display:inline;">
+                                    <input type="hidden" name="id" value="{{ .ID }}">
+                                    <button type="submit" class="action-btn speedup-btn" title="Pull Target Date Back -1 Day">-1 Day</button>
+                                </form>
+                            {{ end }}
+
                             <form action="/package/delay" method="POST" style="display:inline;">
                                 <input type="hidden" name="id" value="{{ .ID }}">
                                 <button type="submit" class="action-btn delay-btn" title="Push Target Date Forward +1 Day">+1 Day</button>

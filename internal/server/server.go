@@ -6,6 +6,8 @@ import (
 	"log"
 	"net/http"
 	"time"
+
+	"github.com/Cfirth725/parcel-herder/internal/db"
 )
 
 // Server holds the application dependencies, primarily the SQL database connection pool.
@@ -120,6 +122,7 @@ func (s *Server) Start(port string) {
 	http.HandleFunc("/package/archive", s.ArchivePackageHandler)
 	http.HandleFunc("/package/to-locker", s.MoveToLockerHandler)
 	http.HandleFunc("/package/delay", s.DelayPackageHandler)
+	http.HandleFunc("/package/speedup", s.SpeedUpPackageHandler)
 	http.HandleFunc("/package/convert-usps", s.ConvertToUSPSHandler)
 	http.HandleFunc("/package/manual", s.ManualAddPackageHandler)
 
@@ -245,10 +248,26 @@ func (s *Server) DelayPackageHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.FormValue("id")
-	query := "UPDATE packages SET expected_delivery_date = date(COALESCE(NULLIF(expected_delivery_date, ''), 'now', 'localtime'), '+1 day'), updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-	_, err := s.DB.Exec(query, id)
-	if err != nil {
-		log.Printf("[ERROR] Failed to delay package %s target date: %v", id, err)
+	if err := db.IncrementPackageDelivery(s.DB, id); err != nil {
+		log.Printf("[ERROR] Failed to delay package %s: %v", id, err)
+		http.Error(w, "Database Error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Location", "/")
+	w.WriteHeader(http.StatusSeeOther)
+}
+
+// SpeedUpPackageHandler pulls the delivery date back 1 day with boundary safeguards
+func (s *Server) SpeedUpPackageHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	id := r.FormValue("id")
+	if err := db.DecrementPackageDelivery(s.DB, id); err != nil {
+		log.Printf("[ERROR] Failed to advance package timeline %s: %v", id, err)
 		http.Error(w, "Database Error", http.StatusInternalServerError)
 		return
 	}

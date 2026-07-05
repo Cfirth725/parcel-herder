@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"log"
 	"strings"
+	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -164,4 +165,53 @@ func CheckDriverShortfalls(db *sql.DB, accountID int64) (bool, error) {
 	}
 
 	return count > 0, nil
+}
+
+// IncrementPackageDelivery pushes the delivery target forward by 1 day cleanly.
+func IncrementPackageDelivery(db *sql.DB, id string) error {
+	query := `
+		UPDATE packages 
+		SET expected_delivery_date = date(COALESCE(NULLIF(expected_delivery_date, ''), 'now', 'localtime'), '+1 day'), 
+		    updated_at = CURRENT_TIMESTAMP 
+		WHERE id = ?;`
+	_, err := db.Exec(query, id)
+	return err
+}
+
+// DecrementPackageDelivery pulls the delivery date back by 1 day, enforcing a strict floor constraint at "today".
+func DecrementPackageDelivery(db *sql.DB, id string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var dateStr string
+	if err := tx.QueryRow("SELECT expected_delivery_date FROM packages WHERE id = ?", id).Scan(&dateStr); err != nil {
+		return err
+	}
+
+	if dateStr == "" {
+		return nil
+	}
+
+	currentExpected, err := time.Parse("2006-01-02", dateStr)
+	if err != nil {
+		return err
+	}
+
+	now := time.Now().Local()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+
+	if !currentExpected.After(today) {
+		return nil // Floor boundary hit, return cleanly
+	}
+
+	newExpected := currentExpected.AddDate(0, 0, -1)
+	query := `UPDATE packages SET expected_delivery_date = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;`
+	if _, err := tx.Exec(query, newExpected.Format("2006-01-02"), id); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
