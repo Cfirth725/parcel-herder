@@ -9,6 +9,8 @@ services:
     environment:
       # Instructs your Go binary to write its SQLite file to our mounted volume directory
       - DB_PATH=/root/data/parcel_herder.db
+      # Sets the timezone to the local one
+      - TZ=America/New_York
     ports:
       # Format: [HOST PORT FROM .env] : [INTERNAL CONTAINER PORT FROM GO APPS]
       # We map your custom dynamic port to port 8080 because that's what srv.Start(appPort) reads
