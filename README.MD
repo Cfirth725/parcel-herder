@@ -11,8 +11,9 @@ A lightweight, concurrent logistics background daemon and dashboard built in Go.
 - **Locker Token Consolidation & Atomic Cascades:** Pins a unified master locker key console at the top of the viewport. Deactivating the master code triggers an atomic database transaction that automatically archive-sweeps all unverified locker shortfall packages simultaneously.
 - **Smart Link Resolver:** Computes dynamic, native deep-links client-side for **USPS, FedEx, UPS, DHL, and OSM Worldwide**, completely leapfrogging commercial email marketing redirect servers to preserve privacy.
 - **Urgency-Driven UI Filtering:** Leverages an internal SQLite temporal state evaluation machine to automatically highlight and pin items marked `ARRIVING TODAY` or flag stale rows for manual review.
+- **Outbound Webhook Alerting:** Dispatches rich Discord embed notifications via non-blocking HTTP workers upon package arrival, decoupled from core ingestion loops with database-backed alert deduplication.
 - **Lightweight High-Contrast Presentation:** Rejects bloated front-end frameworks in favor of semantic HTML5, native CSS variables, and a distraction-free dark mode theme optimized for local terminal dashboards.
-- **Structured DevOps Telemetry:** Built with consistent, scannable log tokens (`[INIT]`, `[SECURE]`, `[IDLE]`, `[REALTIME]`, `[SERVER]`, `[OK]`, `[ERROR]`, `[SHUTDOWN]`) for clean, production-grade terminal visibility.
+- **Structured DevOps Telemetry:** Built with consistent, scannable log tokens (`[INIT]`, `[SECURE]`, `[IDLE]`, `[REALTIME]`, `[SERVER]`, `[WEBHOOK]`, `[OK]`, `[ERROR]`, `[SHUTDOWN]`) for clean, production-grade terminal visibility.
 - **Graceful Shutdown Fallbacks:** Intercepts system interruption signals (`Ctrl+C` / `SIGTERM`) via native channels, executing an explicit database `wal_checkpoint(TRUNCATE)` to cleanly flush memory-mapped journals back to disk before connection severance.
 - **Asynchronous Data Lifecycles:** Runs dedicated background workers using native channel tickers to manage internal disk optimization and state auditing without blocking main server processing loops.
 
@@ -24,6 +25,8 @@ A lightweight, concurrent logistics background daemon and dashboard built in Go.
 │   ├── db/
 │   │   ├── db.go               # Thread-safe SQLite atomic transaction routines targets
 │   │   └── schema.sql          # Normalized multi-table schemas (accounts, packages, locker_status)
+│   ├── notifier/
+│   │   └── discord.go          # Non-blocking Discord webhook client, rich embed builder, & rate-limit backoff
 │   ├── parser/
 │   │   └── parser.go           # Compile-once regex logistics telemetry engine & closed-system bypass filters
 │   ├── scraper/
@@ -82,3 +85,10 @@ A lightweight, concurrent logistics background daemon and dashboard built in Go.
 - [x] Strip debug vectors and tracking tables using link-editor optimization flags (`-ldflags "-s -w"`).
 - [x] Draft a production `docker-compose.yml` blueprint allowing single-file deployment via `.env`.
 - [x] Implement localized `healthcheck` testing utilizing native network monitoring tools inside the runtime shell.
+
+### Phase 7: Outbound Event Alerting & Discord Integration
+- [ ] Extend `.env` initialization to ingest optional `DISCORD_WEBHOOK_URL` and `DISCORD_USER_ID` ping targets while degrading gracefully when unconfigured.
+- [ ] Add an `alert_sent` state column in `schema.sql` and atomic change-detection in `db.go` to guarantee idempotent notifications without duplicate pings.
+- [ ] Architect `internal/notifier/discord.go` with structured embed payloads (carrier badge, native tracking deep-link, locker PIN highlight, and arrival status).
+- [ ] Wire non-blocking webhook dispatch into inbound IMAP delivery confirmations and new locker pickup PIN events in `scraper.go`.
+- [ ] Implement HTTP 429 `Retry-After` rate-limit backoff handling and `[WEBHOOK]` structured telemetry logging.
