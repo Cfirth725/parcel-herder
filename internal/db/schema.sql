@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS packages (
     expected_delivery_date TEXT,
     package_state INTEGER DEFAULT 1,
     is_active INTEGER DEFAULT 1,
+    alert_sent INTEGER DEFAULT 0,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(account_id) REFERENCES accounts(id),
     UNIQUE(tracking_number, box_sequence)

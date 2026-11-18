@@ -46,6 +46,7 @@ A lightweight, concurrent logistics background daemon and dashboard built in Go.
 ```
 
 ## 🗺️ Engineering Roadmap
+
 ### Phase 1: Local Foundation & Data Isolation
 - [x] Establish secure `.env` runtime injection.
 - [x] Implement multi-tenant schema DDL via external `schema.sql`.
@@ -87,8 +88,8 @@ A lightweight, concurrent logistics background daemon and dashboard built in Go.
 - [x] Implement localized `healthcheck` testing utilizing native network monitoring tools inside the runtime shell.
 
 ### Phase 7: Outbound Event Alerting & Discord Integration
-- [ ] Extend `.env` initialization to ingest optional `DISCORD_WEBHOOK_URL` and `DISCORD_USER_ID` ping targets while degrading gracefully when unconfigured.
-- [ ] Add an `alert_sent` state column in `schema.sql` and atomic change-detection in `db.go` to guarantee idempotent notifications without duplicate pings.
-- [ ] Architect `internal/notifier/discord.go` with structured embed payloads (carrier badge, native tracking deep-link, locker PIN highlight, and arrival status).
-- [ ] Wire non-blocking webhook dispatch into inbound IMAP delivery confirmations and new locker pickup PIN events in `scraper.go`.
-- [ ] Implement HTTP 429 `Retry-After` rate-limit backoff handling and `[WEBHOOK]` structured telemetry logging.
+- [x] Extend `.env` initialization to ingest optional `DISCORD_WEBHOOK_URL` and `DISCORD_USER_ID` ping targets while degrading gracefully when unconfigured.
+- [x] Add an `alert_sent` state column in `schema.sql` and atomic change-detection in `db.go` to guarantee idempotent notifications without duplicate pings.
+- [x] Architect `internal/notifier/discord.go` with structured embed payloads (carrier badge, native tracking deep-link, locker PIN highlight, and arrival status).
+- [x] Wire non-blocking webhook dispatch into inbound IMAP delivery confirmations and new locker pickup PIN events in `scraper.go`.
+- [x] Implement HTTP 429 `Retry-After` rate-limit backoff handling and `[WEBHOOK]` structured telemetry logging.

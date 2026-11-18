@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Cfirth725/parcel-herder/internal/db"
+	"github.com/Cfirth725/parcel-herder/internal/notifier"
 	"github.com/Cfirth725/parcel-herder/internal/parser"
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -14,7 +15,7 @@ import (
 
 // StartRealtimeLogisticsListener manages the continuous socket connection to the target
 // IMAP mail server, executing persistent IDLE routines to extract ingress tracking signals.
-func StartRealtimeLogisticsListener(server, email, password string, database *sql.DB) error {
+func StartRealtimeLogisticsListener(server, email, password string, database *sql.DB, discord *notifier.DiscordNotifier) error {
 	options := &imapclient.Options{
 		TLSConfig: &tls.Config{
 			InsecureSkipVerify: false, // Enforce strict certificate authority verification
@@ -40,7 +41,7 @@ func StartRealtimeLogisticsListener(server, email, password string, database *sq
 	}
 
 	// Execution Catch-Up Pass: Sync any unread logs that arrived while app was offline
-	if err := catchUpUnreadMail(client, email, database); err != nil {
+	if err := catchUpUnreadMail(client, email, database, discord); err != nil {
 		log.Printf("[WARNING] Catch-up sweep phase encountered an error: %v", err)
 	}
 
@@ -66,14 +67,14 @@ func StartRealtimeLogisticsListener(server, email, password string, database *sq
 		}
 
 		// Evaluate and process the unread mail data payload drops that broke the IDLE cycle
-		if err := catchUpUnreadMail(client, email, database); err != nil {
+		if err := catchUpUnreadMail(client, email, database, discord); err != nil {
 			log.Printf("[ERROR] Real-time loop execution pass failed: %v", err)
 		}
 	}
 }
 
 // catchUpUnreadMail isolates core extraction, token identification, and local database routing routines.
-func catchUpUnreadMail(client *imapclient.Client, email string, database *sql.DB) error {
+func catchUpUnreadMail(client *imapclient.Client, email string, database *sql.DB, discord *notifier.DiscordNotifier) error {
 	criteria := &imap.SearchCriteria{
 		Not: []imap.SearchCriteria{{Flag: []imap.Flag{imap.FlagSeen}}},
 	}
@@ -128,14 +129,36 @@ func catchUpUnreadMail(client *imapclient.Client, email string, database *sql.DB
 					isLockerInt = 1
 				}
 
-				err = db.InsertOrUpdatePackage(database, accountID, payload.TrackingNumber, payload.Carrier, payload.LockerCode, isLockerInt)
+				shouldAlert, err := db.InsertOrUpdatePackage(
+					database,
+					accountID,
+					payload.TrackingNumber,
+					payload.Carrier,
+					payload.LockerCode,
+					isLockerInt,
+					payload.IsDelivered,
+				)
 				if err != nil {
 					log.Printf("[ERROR] Failed to persist package telemetry to DB: %v", err)
 				} else {
 					log.Printf("[OK] Routed %s telemetry data to Account ID %d", payload.Carrier, accountID)
+					if shouldAlert && discord != nil {
+						statusLabel := "Delivered"
+						if payload.IsLockerToken {
+							statusLabel = "Locker Code Ready"
+						}
+						discord.SendArrivalAlert(notifier.PackageAlert{
+							Carrier:        payload.Carrier,
+							TrackingNumber: payload.TrackingNumber,
+							LockerCode:     payload.LockerCode,
+							IsLocker:       payload.IsLockerToken,
+							Status:         statusLabel,
+						})
+					}
 				}
 			}
 		}
 	}
+
 	return nil
 }

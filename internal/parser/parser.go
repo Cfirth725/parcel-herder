@@ -12,6 +12,7 @@ type LogisticsPayload struct {
 	Carrier        string
 	LockerCode     string
 	IsLockerToken  bool
+	IsDelivered    bool
 }
 
 var (
@@ -34,6 +35,25 @@ var (
 func ParseEmailBody(body string) *LogisticsPayload {
 	payload := &LogisticsPayload{}
 	normalized := strings.ToLower(body)
+
+	// Detect explicit delivery confirmation signals across carrier templates
+	deliveryKeywords := []string{
+		"has been delivered",
+		"was delivered",
+		"package delivered",
+		"shipment delivered",
+		"delivered to",
+		"left at front door",
+		"left in parcel locker",
+		"left with individual",
+		"your order has arrived",
+	}
+	for _, kw := range deliveryKeywords {
+		if strings.Contains(normalized, kw) {
+			payload.IsDelivered = true
+			break
+		}
+	}
 
 	// =========================================================================
 	// 1. SCAN FOR SMART LOCKER PIN TOKENS

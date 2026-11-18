@@ -18,7 +18,7 @@ services:
     volumes:
       # Maps your local DB_PATH file directly to the container's persistent data folder
       # This ensures that even if the container is destroyed, your data is completely safe on your disk!
-      - ./${DB_PATH}:/root/data/parcel_herder.db
+      - ./${DB_PATH}:/root/data
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:${PORT}/"]
       interval: "30s"

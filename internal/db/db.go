@@ -6,6 +6,8 @@ import (
 	"embed"
 	"encoding/hex"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -16,8 +18,15 @@ import (
 var schemaFS embed.FS
 
 // InitDB initializes the database file connection and configures performance pragmas.
-func InitDB(filepath string) *sql.DB {
-	db, err := sql.Open("sqlite3", filepath)
+func InitDB(dbFilepath string) *sql.DB {
+	// Ensure the parent directory exists (e.g., ./data) before opening SQLite
+	if dir := filepath.Dir(dbFilepath); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			log.Fatalf("[ERROR] Failed to create database directory %s: %v", dir, err)
+		}
+	}
+
+	db, err := sql.Open("sqlite3", dbFilepath)
 	if err != nil {
 		log.Fatalf("[ERROR] Failed to connect to database: %v", err)
 	}
@@ -88,46 +97,84 @@ func GetAccountID(db *sql.DB, email string) (int64, error) {
 }
 
 // InsertOrUpdatePackage writes parsed tracking telemetry and smart locker pins into the data layer defensively.
-func InsertOrUpdatePackage(db *sql.DB, accountID int64, trackingNum, carrier, lockerCode string, isLockerInt int) error {
+// Returns shouldAlert = true when a new delivery confirmation or a new locker pickup code is recorded.
+func InsertOrUpdatePackage(db *sql.DB, accountID int64, trackingNum, carrier, lockerCode string, isLockerInt int, isDelivered bool) (bool, error) {
 	tx, err := db.Begin()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
+
+	shouldAlert := false
+	statusStr := "In Transit"
+	locationStr := "Sorting Facility"
+	if isDelivered {
+		statusStr = "Delivered"
+		locationStr = "Delivered"
+	}
 
 	if trackingNum != "" {
 		if trackingNum == "MANUAL_ACTION_REQUIRED" {
 			var maxSeq int
 			err := tx.QueryRow(`SELECT COALESCE(MAX(box_sequence), 0) FROM packages WHERE tracking_number = 'MANUAL_ACTION_REQUIRED'`).Scan(&maxSeq)
 			if err != nil {
-				return err
+				return false, err
 			}
 			nextSeq := maxSeq + 1
 
+			alertFlag := 0
+			if isDelivered {
+				alertFlag = 1
+				shouldAlert = true
+			} else {
+				locationStr = "Action Required"
+			}
+
 			insertQuery := `
-				INSERT INTO packages (account_id, tracking_number, box_sequence, carrier, last_status, location_state, is_active, updated_at)
-				VALUES (?, ?, ?, ?, 'In Transit', 'Action Required', 1, CURRENT_TIMESTAMP);
+				INSERT INTO packages (account_id, tracking_number, box_sequence, carrier, last_status, location_state, is_active, alert_sent, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP);
 			`
-			_, err = tx.Exec(insertQuery, accountID, trackingNum, nextSeq, carrier)
+			_, err = tx.Exec(insertQuery, accountID, trackingNum, nextSeq, carrier, statusStr, locationStr, alertFlag)
 			if err != nil {
-				return err
+				return false, err
 			}
 		} else {
+			// Check existing alert_sent state before upserting so we never duplicate delivery pings
+			var existingAlertSent int
+			err := tx.QueryRow(`SELECT alert_sent FROM packages WHERE tracking_number = ? AND box_sequence = 1`, trackingNum).Scan(&existingAlertSent)
+			isNewRow := (err == sql.ErrNoRows)
+
+			alertFlag := existingAlertSent
+			if isDelivered && (isNewRow || existingAlertSent == 0) {
+				alertFlag = 1
+				shouldAlert = true
+			}
+
 			upsertQuery := `
-				INSERT INTO packages (account_id, tracking_number, box_sequence, carrier, last_status, location_state, is_active, updated_at)
-				VALUES (?, ?, 1, ?, 'In Transit', 'Sorting Facility', 1, CURRENT_TIMESTAMP)
+				INSERT INTO packages (account_id, tracking_number, box_sequence, carrier, last_status, location_state, is_active, alert_sent, updated_at)
+				VALUES (?, ?, 1, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP)
 				ON CONFLICT(tracking_number, box_sequence) DO UPDATE SET
-					last_status = 'In Transit',
+					last_status = CASE WHEN excluded.last_status = 'Delivered' THEN 'Delivered' ELSE packages.last_status END,
+					location_state = CASE WHEN excluded.last_status = 'Delivered' THEN 'Delivered' ELSE packages.location_state END,
+					alert_sent = excluded.alert_sent,
 					updated_at = CURRENT_TIMESTAMP;
 			`
-			_, err = tx.Exec(upsertQuery, accountID, trackingNum, carrier)
+			_, err = tx.Exec(upsertQuery, accountID, trackingNum, carrier, statusStr, locationStr, alertFlag)
 			if err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
 
 	if lockerCode != "" {
+		// Only alert if this is a brand-new code or the locker wasn't already active with this exact PIN
+		var prevCode string
+		var prevActive int
+		err := tx.QueryRow(`SELECT latest_code, is_active FROM locker_status WHERE account_id = ?`, accountID).Scan(&prevCode, &prevActive)
+		if err == sql.ErrNoRows || prevCode != lockerCode || prevActive == 0 {
+			shouldAlert = true
+		}
+
 		lockerQuery := `
 			INSERT INTO locker_status (account_id, latest_code, is_active, updated_at)
 			VALUES (?, ?, ?, CURRENT_TIMESTAMP)
@@ -138,11 +185,15 @@ func InsertOrUpdatePackage(db *sql.DB, accountID int64, trackingNum, carrier, lo
 		`
 		_, err = tx.Exec(lockerQuery, accountID, lockerCode, isLockerInt, lockerCode, isLockerInt)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+
+	return shouldAlert, nil
 }
 
 // CheckDriverShortfalls verifies if an account holds packages marked delivered to a locker station

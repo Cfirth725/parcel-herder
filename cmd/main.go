@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Cfirth725/parcel-herder/internal/db"
+	"github.com/Cfirth725/parcel-herder/internal/notifier"
 	"github.com/Cfirth725/parcel-herder/internal/scraper"
 	"github.com/Cfirth725/parcel-herder/internal/server"
 	"github.com/joho/godotenv"
@@ -28,10 +29,11 @@ func main() {
 
 	dbPath := os.Getenv("DB_PATH")
 	if dbPath == "" {
-		dbPath = "parcel_herder.db"
+		dbPath = "data/parcel_herder.db"
 	}
 
 	database := db.InitDB(dbPath)
+	discordNotifier := notifier.NewDiscordNotifier()
 
 	imapServer := os.Getenv("YAHOO_IMAP_SERVER")
 	if imapServer == "" {
@@ -78,7 +80,7 @@ func main() {
 		t := target // Explicit local re-allocation ensures closure isolation safety across concurrent boundaries
 		go func() {
 			for {
-				err := scraper.StartRealtimeLogisticsListener(imapServer, t.Email, t.Password, database)
+				err := scraper.StartRealtimeLogisticsListener(imapServer, t.Email, t.Password, database, discordNotifier)
 				if err != nil {
 					log.Printf("[FATAL FAILURE] Real-time IMAP stream disconnected for %s: %v", t.Email, err)
 					log.Printf("[RECOVERY] Attempting socket stream reconnection for %s in 10 seconds...", t.Email)
