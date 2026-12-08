@@ -1,10 +1,15 @@
 package server
 
 import (
+	"crypto/subtle"
 	"database/sql"
+	"encoding/json"
+	"html"
 	"html/template"
 	"log"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/Cfirth725/parcel-herder/internal/db"
@@ -20,11 +25,12 @@ type PackageView struct {
 	ID                   int
 	TrackingNumber       string
 	Carrier              string
+	ItemLabel            string
 	CreatedAt            string
 	TrackingURL          string
 	ExpectedDeliveryDate string
 	PackageState         int
-	UrgencyClass         string // Computed values: "urgency-today", "urgency-stale", or "urgency-normal"
+	UrgencyClass         string
 }
 
 // DashboardData consolidates package streams and active master locker PINs into a single template payload.
@@ -33,9 +39,146 @@ type DashboardData struct {
 	LockerCode string
 }
 
+// HouseholdPackageDTO represents a single active delivery item for the Waypoint kiosk API.
+type HouseholdPackageDTO struct {
+	ID                   int    `json:"id"`
+	TrackingNumber       string `json:"tracking_number"`
+	Carrier              string `json:"carrier"`
+	ItemLabel            string `json:"item_label"`
+	Status               string `json:"status"`
+	LocationState        string `json:"location_state"`
+	ExpectedDeliveryDate string `json:"expected_delivery_date"`
+	Urgency              string `json:"urgency"`
+	TrackingURL          string `json:"tracking_url"`
+	UpdatedAt            string `json:"updated_at"`
+}
+
+// HouseholdPackagesResponse is the JSON contract served to Waypoint.
+type HouseholdPackagesResponse struct {
+	Status     string                `json:"status"`
+	Timestamp  string                `json:"timestamp"`
+	LockerCode string                `json:"locker_code"`
+	Count      int                   `json:"count"`
+	Packages   []HouseholdPackageDTO `json:"packages"`
+}
+
 // NewServer initializes and returns a pointer to a new Server instance.
-func NewServer(db *sql.DB) *Server {
-	return &Server{DB: db}
+func NewServer(database *sql.DB) *Server {
+	return &Server{DB: database}
+}
+
+// HealthHandler provides an unauthenticated liveness endpoint for Docker and Waypoint probes.
+func (s *Server) HealthHandler(w http.ResponseWriter, r *http.Request) {
+	if err := s.DB.Ping(); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"status":"error","db":"unreachable"}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
+}
+
+// apiKeyAuth guards /api/v1/* endpoints using PARCEL_HERDER_API_KEY (or API_KEY).
+func apiKeyAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		expectedKey := strings.TrimSpace(os.Getenv("PARCEL_HERDER_API_KEY"))
+		if expectedKey == "" {
+			expectedKey = strings.TrimSpace(os.Getenv("API_KEY"))
+		}
+
+		providedKey := strings.TrimSpace(r.Header.Get("X-API-Key"))
+		if expectedKey == "" || subtle.ConstantTimeCompare([]byte(providedKey), []byte(expectedKey)) != 1 {
+			log.Printf("[SECURE] Blocked unauthorized API request to %s from %s", r.URL.Path, r.RemoteAddr)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"status":"error","message":"unauthorized"}`))
+			return
+		}
+
+		next(w, r)
+	}
+}
+
+// HouseholdPackagesAPIHandler returns active packages and any active locker PIN for Waypoint.
+func (s *Server) HouseholdPackagesAPIHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var lockerCode string
+	_ = s.DB.QueryRow(`SELECT latest_code FROM locker_status WHERE is_active = 1 ORDER BY updated_at DESC LIMIT 1`).Scan(&lockerCode)
+
+	query := `
+		SELECT 
+			id, 
+			tracking_number, 
+			carrier, 
+			COALESCE(item_label, ''),
+			last_status,
+			location_state,
+			COALESCE(expected_delivery_date, ''), 
+			updated_at
+		FROM packages 
+		WHERE package_state != 3 
+		ORDER BY 
+			CASE 
+				WHEN expected_delivery_date = date('now', 'localtime') THEN 0 
+				WHEN expected_delivery_date < date('now', 'localtime') AND expected_delivery_date != '' THEN 1 
+				ELSE 2 
+			END, 
+			id DESC`
+
+	rows, err := s.DB.Query(query)
+	if err != nil {
+		log.Printf("[ERROR] Household API query failed: %v", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	nowStr := time.Now().Format("2006-01-02")
+	items := make([]HouseholdPackageDTO, 0)
+
+	for rows.Next() {
+		var pkg HouseholdPackageDTO
+		if err := rows.Scan(
+			&pkg.ID,
+			&pkg.TrackingNumber,
+			&pkg.Carrier,
+			&pkg.ItemLabel,
+			&pkg.Status,
+			&pkg.LocationState,
+			&pkg.ExpectedDeliveryDate,
+			&pkg.UpdatedAt,
+		); err != nil {
+			continue
+		}
+
+		pkg.TrackingURL = resolveSmartLink(pkg.Carrier, pkg.TrackingNumber)
+		pkg.Urgency = "normal"
+		if pkg.ExpectedDeliveryDate != "" {
+			if pkg.ExpectedDeliveryDate == nowStr {
+				pkg.Urgency = "today"
+			} else if pkg.ExpectedDeliveryDate < nowStr {
+				pkg.Urgency = "stale"
+			}
+		}
+
+		items = append(items, pkg)
+	}
+
+	resp := HouseholdPackagesResponse{
+		Status:     "ok",
+		Timestamp:  time.Now().UTC().Format(time.RFC3339),
+		LockerCode: lockerCode,
+		Count:      len(items),
+		Packages:   items,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // DashboardHandler pulls active logistics telemetry and executes the high-contrast dashboard layout.
@@ -57,6 +200,7 @@ func (s *Server) DashboardHandler(w http.ResponseWriter, r *http.Request) {
 			id, 
 			tracking_number, 
 			carrier, 
+			COALESCE(item_label, ''),
 			datetime(updated_at, 'localtime'), 
 			COALESCE(expected_delivery_date, ''), 
 			package_state 
@@ -82,7 +226,7 @@ func (s *Server) DashboardHandler(w http.ResponseWriter, r *http.Request) {
 
 	for rows.Next() {
 		var p PackageView
-		err := rows.Scan(&p.ID, &p.TrackingNumber, &p.Carrier, &p.CreatedAt, &p.ExpectedDeliveryDate, &p.PackageState)
+		err := rows.Scan(&p.ID, &p.TrackingNumber, &p.Carrier, &p.ItemLabel, &p.CreatedAt, &p.ExpectedDeliveryDate, &p.PackageState)
 		if err != nil {
 			log.Printf("[ERROR] Row scanning failure: %v", err)
 			continue
@@ -117,6 +261,9 @@ func (s *Server) DashboardHandler(w http.ResponseWriter, r *http.Request) {
 
 // Start registers the routes, mounts the flat static assets directory, and serves the HTTP core.
 func (s *Server) Start(port string) {
+	http.HandleFunc("/health", s.HealthHandler)
+	http.HandleFunc("/api/v1/packages/household", apiKeyAuth(s.HouseholdPackagesAPIHandler))
+
 	http.HandleFunc("/", s.DashboardHandler)
 	http.HandleFunc("/locker/clear", s.LockerClearHandler)
 	http.HandleFunc("/package/archive", s.ArchivePackageHandler)
@@ -124,6 +271,7 @@ func (s *Server) Start(port string) {
 	http.HandleFunc("/package/delay", s.DelayPackageHandler)
 	http.HandleFunc("/package/speedup", s.SpeedUpPackageHandler)
 	http.HandleFunc("/package/convert-usps", s.ConvertToUSPSHandler)
+	http.HandleFunc("/package/label", s.UpdatePackageLabelHandler)
 	http.HandleFunc("/package/manual", s.ManualAddPackageHandler)
 
 	fs := http.FileServer(http.Dir("web/static"))
@@ -138,11 +286,11 @@ func (s *Server) Start(port string) {
 // resolveSmartLink pairs a tracking number with a carrier's native deep-link syntax.
 func resolveSmartLink(carrier, trackingNum string) string {
 	switch carrier {
-	case "USPS":
+	case "USPS", "USPS (via Etsy)":
 		return "https://tools.usps.com/go/TrackConfirmAction?tLabels=" + trackingNum
 	case "FedEx":
 		return "https://www.fedex.com/fedextrack/?trknbr=" + trackingNum
-	case "UPS":
+	case "UPS", "UPS (via Etsy)":
 		return "https://www.ups.com/track?tracknum=" + trackingNum
 	case "DHL":
 		return "https://www.dhl.com/en/express/tracking.html?AWB=" + trackingNum
@@ -154,6 +302,25 @@ func resolveSmartLink(carrier, trackingNum string) string {
 	default:
 		return ""
 	}
+}
+
+// UpdatePackageLabelHandler saves an optional human-readable note describing what is inside the shipment.
+func (s *Server) UpdatePackageLabelHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	id := r.FormValue("id")
+	label := r.FormValue("item_label")
+	if err := db.UpdatePackageLabel(s.DB, id, label); err != nil {
+		log.Printf("[ERROR] Failed to update label for package %s: %v", id, err)
+		http.Error(w, "Database Error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Location", "/")
+	w.WriteHeader(http.StatusSeeOther)
 }
 
 // LockerClearHandler handles POST requests to clear the active master locker PIN
@@ -172,16 +339,13 @@ func (s *Server) LockerClearHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 
-	lockerQuery := "UPDATE locker_status SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE account_id = 1 AND is_active = 1"
-	_, err = tx.Exec(lockerQuery)
-	if err != nil {
+	if _, err := tx.Exec("UPDATE locker_status SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE account_id = 1 AND is_active = 1"); err != nil {
 		log.Printf("[ERROR] Transaction failed during locker status update: %v", err)
 		http.Error(w, "Database Update Failure", http.StatusInternalServerError)
 		return
 	}
 
-	packageQuery := "UPDATE packages SET package_state = 3, updated_at = CURRENT_TIMESTAMP WHERE package_state = 2"
-	res, err := tx.Exec(packageQuery)
+	res, err := tx.Exec("UPDATE packages SET package_state = 3, updated_at = CURRENT_TIMESTAMP WHERE package_state = 2")
 	if err != nil {
 		log.Printf("[ERROR] Transaction failed during cascade package archive: %v", err)
 		http.Error(w, "Database Update Failure", http.StatusInternalServerError)
@@ -210,8 +374,7 @@ func (s *Server) ArchivePackageHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.FormValue("id")
-	_, err := s.DB.Exec("UPDATE packages SET package_state = 3, updated_at = CURRENT_TIMESTAMP WHERE id = ?", id)
-	if err != nil {
+	if _, err := s.DB.Exec("UPDATE packages SET package_state = 3, updated_at = CURRENT_TIMESTAMP WHERE id = ?", id); err != nil {
 		log.Printf("[ERROR] Failed to archive package %s: %v", id, err)
 		http.Error(w, "Database Error", http.StatusInternalServerError)
 		return
@@ -229,8 +392,7 @@ func (s *Server) MoveToLockerHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.FormValue("id")
-	_, err := s.DB.Exec("UPDATE packages SET package_state = 2, updated_at = CURRENT_TIMESTAMP WHERE id = ?", id)
-	if err != nil {
+	if _, err := s.DB.Exec("UPDATE packages SET package_state = 2, updated_at = CURRENT_TIMESTAMP WHERE id = ?", id); err != nil {
 		log.Printf("[ERROR] Failed to shift package %s to locker state: %v", id, err)
 		http.Error(w, "Database Error", http.StatusInternalServerError)
 		return
@@ -258,7 +420,7 @@ func (s *Server) DelayPackageHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusSeeOther)
 }
 
-// SpeedUpPackageHandler pulls the delivery date back 1 day with boundary safeguards
+// SpeedUpPackageHandler pulls the delivery date back 1 day with boundary safeguards.
 func (s *Server) SpeedUpPackageHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -284,10 +446,7 @@ func (s *Server) ConvertToUSPSHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.FormValue("id")
-
-	query := `UPDATE packages SET carrier = 'USPS', updated_at = CURRENT_TIMESTAMP WHERE id = ?`
-	_, err := s.DB.Exec(query, id)
-	if err != nil {
+	if _, err := s.DB.Exec(`UPDATE packages SET carrier = 'USPS', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, id); err != nil {
 		log.Printf("[ERROR] Failed to convert package %s to USPS: %v", id, err)
 		http.Error(w, "Database Modification Error", http.StatusInternalServerError)
 		return
@@ -307,29 +466,27 @@ func (s *Server) ManualAddPackageHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Extract parameters from your form inputs
-	trackingNum := r.FormValue("tracking_number")
-	carrier := r.FormValue("carrier")
+	trackingNum := strings.TrimSpace(r.FormValue("tracking_number"))
+	carrier := strings.TrimSpace(r.FormValue("carrier"))
+	itemLabel := html.EscapeString(strings.TrimSpace(r.FormValue("item_label")))
 
 	if trackingNum == "" || carrier == "" {
 		http.Error(w, "Bad Request: Missing Tracking Number or Carrier", http.StatusBadRequest)
 		return
 	}
 
-	// Default to today's date so manual cards populate active views immediately
 	expectedDate := time.Now().Format("2006-01-02")
 
-	// Fixed query: Removed non-existent created_at column to align with schema.sql
 	query := `
-		INSERT INTO packages (account_id, tracking_number, carrier, expected_delivery_date, package_state, last_status, location_state, updated_at)
-		VALUES (1, ?, ?, ?, 0, 'In Transit', 'In Transit', CURRENT_TIMESTAMP)
+		INSERT INTO packages (account_id, tracking_number, carrier, item_label, expected_delivery_date, package_state, last_status, location_state, updated_at)
+		VALUES (1, ?, ?, ?, ?, 0, 'In Transit', 'In Transit', CURRENT_TIMESTAMP)
 		ON CONFLICT(tracking_number, box_sequence) DO UPDATE SET
+			item_label = CASE WHEN EXCLUDED.item_label != '' THEN EXCLUDED.item_label ELSE packages.item_label END,
 			expected_delivery_date = COALESCE(NULLIF(EXCLUDED.expected_delivery_date, ''), expected_delivery_date),
 			updated_at = CURRENT_TIMESTAMP;
 	`
 
-	_, err := s.DB.Exec(query, trackingNum, carrier, expectedDate)
-	if err != nil {
+	if _, err := s.DB.Exec(query, trackingNum, carrier, itemLabel, expectedDate); err != nil {
 		log.Printf("[ERROR] Failed to manually inject package %s: %v", trackingNum, err)
 		http.Error(w, "Database Modification Failure", http.StatusInternalServerError)
 		return
@@ -337,7 +494,6 @@ func (s *Server) ManualAddPackageHandler(w http.ResponseWriter, r *http.Request)
 
 	log.Printf("[OK] Package %s (%s) manually registered to Master Profile.", trackingNum, carrier)
 
-	// Redirect cleanly back to the main dashboard viewport
 	w.Header().Set("Location", "/")
 	w.WriteHeader(http.StatusSeeOther)
 }
@@ -347,11 +503,9 @@ func (s *Server) ManualAddPackageHandler(w http.ResponseWriter, r *http.Request)
 func (s *Server) StartArchivingCron(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 
-	// Execute the routine asynchronously inside a dedicated background goroutine loop
 	go func() {
 		log.Printf("[INIT] Automated Package Archiving Cron activated (Interval: %v)", interval)
 		for range ticker.C {
-			// Purge archived entries older than 7 days to keep SQLite indexing incredibly fast
 			query := `
 				DELETE FROM packages 
 				WHERE package_state = 3 
@@ -407,8 +561,7 @@ func (s *Server) CheckDriverShortfallsLocal() (bool, error) {
 		  AND (l.latest_code IS NULL OR l.latest_code = '');
 	`
 
-	err := s.DB.QueryRow(query).Scan(&count)
-	if err != nil {
+	if err := s.DB.QueryRow(query).Scan(&count); err != nil {
 		return false, err
 	}
 

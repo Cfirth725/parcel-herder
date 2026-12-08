@@ -390,3 +390,43 @@ code {
     color: var(--text-secondary);
     max-width: 400px;
 }
+
+/* --- Optional Package Item Labels --- */
+.item-label-banner {
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    background-color: rgba(88, 166, 255, 0.08);
+    border-left: 3px solid var(--accent-blue);
+    padding: 0.35rem 0.6rem;
+    border-radius: 3px;
+    margin-bottom: 0.75rem;
+}
+
+.item-label-form {
+    display: flex;
+    gap: 0.4rem;
+    margin-top: 0.85rem;
+}
+
+.item-label-input {
+    flex: 1;
+    min-width: 0;
+    background-color: var(--bg-main);
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    padding: 0.35rem 0.5rem;
+    border-radius: 4px;
+    font-size: 0.8rem;
+}
+
+.item-label-input:focus {
+    border-color: var(--accent-blue);
+    outline: none;
+}
+
+.label-save-btn:hover {
+    border-color: var(--accent-blue);
+    color: var(--accent-blue);
+    background: rgba(88, 166, 255, 0.05);
+}

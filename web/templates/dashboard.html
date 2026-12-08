@@ -18,6 +18,7 @@
             <form action="/package/manual" method="POST" class="manual-form">
                 <input type="text" name="carrier" placeholder="Carrier (e.g., USPS, Etsy)" required>
                 <input type="text" name="tracking_number" placeholder="Tracking Number or PIN" required>
+                <input type="text" name="item_label" placeholder="What's inside? (optional)" maxlength="120">
                 <button type="submit" class="btn-primary">Register Package</button>
             </form>
         </section>
@@ -56,6 +57,10 @@
                                 <div class="trajectory-badge locker-indicator">🏢 IN BUILDING LOCKER (UNVERIFIED)</div>
                             {{ end }}
 
+                            {{ if ne .ItemLabel "" }}
+                                <div class="item-label-banner">🎁 {{ .ItemLabel }}</div>
+                            {{ end }}
+
                             {{ if eq .TrackingNumber "MANUAL_ACTION_REQUIRED" }}
                                 <div class="action-notice">
                                     <p>⚠️ Tracking data hidden by platform encryption.</p>
@@ -80,6 +85,12 @@
                                     <span class="date-val">{{ .ExpectedDeliveryDate }}</span>
                                 </div>
                             {{ end }}
+
+                            <form action="/package/label" method="POST" class="item-label-form">
+                                <input type="hidden" name="id" value="{{ .ID }}">
+                                <input type="text" name="item_label" value="{{ .ItemLabel }}" placeholder="Add item note (e.g., Dog treats, Gift)..." maxlength="120" class="item-label-input">
+                                <button type="submit" class="action-btn label-save-btn" title="Save Item Note">Save</button>
+                            </form>
                         </div>
 
                         <div class="card-actions">
