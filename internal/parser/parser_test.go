@@ -41,6 +41,20 @@ func TestParseEmailBody_DeliveryAndLockerDetection(t *testing.T) {
 			wantDelivered: true,
 		},
 		{
+			name:          "HTML Markup With Amazon Order ID Should Not Misparse As FedEx",
+			body:          `<html><body style="font-size:120000000000px">From: shipment-tracking@amazon.com Order #112-7654321-1234567 Your Amazon.com shipment has shipped!</body></html>`,
+			wantCarrier:   "Amazon",
+			wantTracking:  "MANUAL_ACTION_REQUIRED",
+			wantDelivered: false,
+		},
+		{
+			name:          "DHL Footer Text With Unrelated Timestamp Should Not Misparse",
+			body:          `<div>Your USPS package 9400111899223344556677 is in transit. Footer ref 1733688000 We partner with USPS, UPS, FedEx, and DHL.</div>`,
+			wantCarrier:   "USPS",
+			wantTracking:  "9400111899223344556677",
+			wantDelivered: false,
+		},
+		{
 			name:          "Closed Ecosystem Amazon Delivered",
 			body:          "From: shipment-tracking@amazon.com - Your order has arrived! Left with individual.",
 			wantCarrier:   "Amazon",
