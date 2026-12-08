@@ -5,13 +5,14 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/hex"
+	"html"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	_ "modernc.org/sqlite"
 )
 
 //go:embed schema.sql
@@ -19,40 +20,48 @@ var schemaFS embed.FS
 
 // InitDB initializes the database file connection and configures performance pragmas.
 func InitDB(dbFilepath string) *sql.DB {
-	// Ensure the parent directory exists (e.g., ./data) before opening SQLite
 	if dir := filepath.Dir(dbFilepath); dir != "." && dir != "" {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			log.Fatalf("[ERROR] Failed to create database directory %s: %v", dir, err)
 		}
 	}
 
-	db, err := sql.Open("sqlite3", dbFilepath)
+	dsn := dbFilepath + "?_pragma=foreign_keys(ON)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	database, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		log.Fatalf("[ERROR] Failed to connect to database: %v", err)
 	}
 
-	_, err = db.Exec(`PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;`)
-	if err != nil {
-		log.Fatalf("[ERROR] Failed to set SQLite pragmas: %v", err)
-	}
-
-	executeSchema(db)
-	return db
+	executeSchema(database)
+	runMigrations(database)
+	return database
 }
 
 // executeSchema reads the embedded schema DDL script and applies it to the database instance.
-func executeSchema(db *sql.DB) {
+func executeSchema(database *sql.DB) {
 	statements, err := schemaFS.ReadFile("schema.sql")
 	if err != nil {
 		log.Fatalf("[ERROR] Failed to read embedded database schema file: %v", err)
 	}
 
-	_, err = db.Exec(string(statements))
-	if err != nil {
+	if _, err := database.Exec(string(statements)); err != nil {
 		log.Fatalf("[ERROR] Failed to execute schema initialization script: %v", err)
 	}
 
 	log.Println("[INIT] Database architecture initialized smoothly via embedded schema.")
+}
+
+// runMigrations safely applies non-destructive column additions to existing SQLite files.
+func runMigrations(database *sql.DB) {
+	var count int
+	err := database.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('packages') WHERE name = 'item_label'`).Scan(&count)
+	if err == nil && count == 0 {
+		if _, err := database.Exec(`ALTER TABLE packages ADD COLUMN item_label TEXT DEFAULT ''`); err != nil {
+			log.Printf("[WARN] Migration check for item_label: %v", err)
+		} else {
+			log.Println("[INIT] Migrated packages table: added optional item_label column.")
+		}
+	}
 }
 
 // hashEmail normalizes an email address string and returns its SHA-256 hex digest.
@@ -64,42 +73,38 @@ func hashEmail(email string) string {
 }
 
 // CreateAccount inserts a blind cryptographic hash of an email into the accounts mapping.
-func CreateAccount(db *sql.DB, email string) (int64, error) {
+func CreateAccount(database *sql.DB, email string) (int64, error) {
 	hashedEmail := hashEmail(email)
-
 	query := `INSERT INTO accounts (email) VALUES (?) ON CONFLICT(email) DO UPDATE SET email=email;`
 
-	result, err := db.Exec(query, hashedEmail)
+	result, err := database.Exec(query, hashedEmail)
 	if err != nil {
 		return 0, err
 	}
 
 	id, err := result.LastInsertId()
 	if err != nil || id == 0 {
-		return GetAccountID(db, email)
+		return GetAccountID(database, email)
 	}
 
 	return id, nil
 }
 
 // GetAccountID fetches the unique internal row ID corresponding to a given email address string.
-func GetAccountID(db *sql.DB, email string) (int64, error) {
+func GetAccountID(database *sql.DB, email string) (int64, error) {
 	hashedEmail := hashEmail(email)
 	var id int64
-	query := `SELECT id FROM accounts WHERE email = ?;`
-
-	err := db.QueryRow(query, hashedEmail).Scan(&id)
+	err := database.QueryRow(`SELECT id FROM accounts WHERE email = ?;`, hashedEmail).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
-
 	return id, nil
 }
 
 // InsertOrUpdatePackage writes parsed tracking telemetry and smart locker pins into the data layer defensively.
 // Returns shouldAlert = true when a new delivery confirmation or a new locker pickup code is recorded.
-func InsertOrUpdatePackage(db *sql.DB, accountID int64, trackingNum, carrier, lockerCode string, isLockerInt int, isDelivered bool) (bool, error) {
-	tx, err := db.Begin()
+func InsertOrUpdatePackage(database *sql.DB, accountID int64, trackingNum, carrier, lockerCode string, isLockerInt int, isDelivered bool) (bool, error) {
+	tx, err := database.Begin()
 	if err != nil {
 		return false, err
 	}
@@ -131,15 +136,13 @@ func InsertOrUpdatePackage(db *sql.DB, accountID int64, trackingNum, carrier, lo
 			}
 
 			insertQuery := `
-				INSERT INTO packages (account_id, tracking_number, box_sequence, carrier, last_status, location_state, is_active, alert_sent, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP);
+				INSERT INTO packages (account_id, tracking_number, box_sequence, carrier, item_label, last_status, location_state, is_active, alert_sent, updated_at)
+				VALUES (?, ?, ?, ?, '', ?, ?, 1, ?, CURRENT_TIMESTAMP);
 			`
-			_, err = tx.Exec(insertQuery, accountID, trackingNum, nextSeq, carrier, statusStr, locationStr, alertFlag)
-			if err != nil {
+			if _, err := tx.Exec(insertQuery, accountID, trackingNum, nextSeq, carrier, statusStr, locationStr, alertFlag); err != nil {
 				return false, err
 			}
 		} else {
-			// Check existing alert_sent state before upserting so we never duplicate delivery pings
 			var existingAlertSent int
 			err := tx.QueryRow(`SELECT alert_sent FROM packages WHERE tracking_number = ? AND box_sequence = 1`, trackingNum).Scan(&existingAlertSent)
 			isNewRow := (err == sql.ErrNoRows)
@@ -151,23 +154,22 @@ func InsertOrUpdatePackage(db *sql.DB, accountID int64, trackingNum, carrier, lo
 			}
 
 			upsertQuery := `
-				INSERT INTO packages (account_id, tracking_number, box_sequence, carrier, last_status, location_state, is_active, alert_sent, updated_at)
-				VALUES (?, ?, 1, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP)
+				INSERT INTO packages (account_id, tracking_number, box_sequence, carrier, item_label, last_status, location_state, is_active, alert_sent, updated_at)
+				VALUES (?, ?, 1, ?, '', ?, ?, 1, ?, CURRENT_TIMESTAMP)
 				ON CONFLICT(tracking_number, box_sequence) DO UPDATE SET
+					carrier = CASE WHEN packages.carrier = '' THEN excluded.carrier ELSE packages.carrier END,
 					last_status = CASE WHEN excluded.last_status = 'Delivered' THEN 'Delivered' ELSE packages.last_status END,
 					location_state = CASE WHEN excluded.last_status = 'Delivered' THEN 'Delivered' ELSE packages.location_state END,
 					alert_sent = excluded.alert_sent,
 					updated_at = CURRENT_TIMESTAMP;
 			`
-			_, err = tx.Exec(upsertQuery, accountID, trackingNum, carrier, statusStr, locationStr, alertFlag)
-			if err != nil {
+			if _, err := tx.Exec(upsertQuery, accountID, trackingNum, carrier, statusStr, locationStr, alertFlag); err != nil {
 				return false, err
 			}
 		}
 	}
 
 	if lockerCode != "" {
-		// Only alert if this is a brand-new code or the locker wasn't already active with this exact PIN
 		var prevCode string
 		var prevActive int
 		err := tx.QueryRow(`SELECT latest_code, is_active FROM locker_status WHERE account_id = ?`, accountID).Scan(&prevCode, &prevActive)
@@ -183,8 +185,7 @@ func InsertOrUpdatePackage(db *sql.DB, accountID int64, trackingNum, carrier, lo
 				is_active = ?,
 				updated_at = CURRENT_TIMESTAMP;
 		`
-		_, err = tx.Exec(lockerQuery, accountID, lockerCode, isLockerInt, lockerCode, isLockerInt)
-		if err != nil {
+		if _, err := tx.Exec(lockerQuery, accountID, lockerCode, isLockerInt, lockerCode, isLockerInt); err != nil {
 			return false, err
 		}
 	}
@@ -196,9 +197,19 @@ func InsertOrUpdatePackage(db *sql.DB, accountID int64, trackingNum, carrier, lo
 	return shouldAlert, nil
 }
 
+// UpdatePackageLabel sanitizes and saves an optional human-readable item note on a package row.
+func UpdatePackageLabel(database *sql.DB, id, rawLabel string) error {
+	clean := html.EscapeString(strings.TrimSpace(rawLabel))
+	if len(clean) > 120 {
+		clean = clean[:120]
+	}
+	_, err := database.Exec(`UPDATE packages SET item_label = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, clean, id)
+	return err
+}
+
 // CheckDriverShortfalls verifies if an account holds packages marked delivered to a locker station
 // that lack a corresponding active collection PIN inside locker_status.
-func CheckDriverShortfalls(db *sql.DB, accountID int64) (bool, error) {
+func CheckDriverShortfalls(database *sql.DB, accountID int64) (bool, error) {
 	var count int
 	query := `
 		SELECT COUNT(*) 
@@ -210,8 +221,7 @@ func CheckDriverShortfalls(db *sql.DB, accountID int64) (bool, error) {
 		  AND (l.latest_code IS NULL OR l.latest_code = '');
 	`
 
-	err := db.QueryRow(query, accountID).Scan(&count)
-	if err != nil {
+	if err := database.QueryRow(query, accountID).Scan(&count); err != nil {
 		return false, err
 	}
 
@@ -219,19 +229,19 @@ func CheckDriverShortfalls(db *sql.DB, accountID int64) (bool, error) {
 }
 
 // IncrementPackageDelivery pushes the delivery target forward by 1 day cleanly.
-func IncrementPackageDelivery(db *sql.DB, id string) error {
+func IncrementPackageDelivery(database *sql.DB, id string) error {
 	query := `
 		UPDATE packages 
 		SET expected_delivery_date = date(COALESCE(NULLIF(expected_delivery_date, ''), 'now', 'localtime'), '+1 day'), 
 		    updated_at = CURRENT_TIMESTAMP 
 		WHERE id = ?;`
-	_, err := db.Exec(query, id)
+	_, err := database.Exec(query, id)
 	return err
 }
 
 // DecrementPackageDelivery pulls the delivery date back by 1 day, enforcing a strict floor constraint at "today".
-func DecrementPackageDelivery(db *sql.DB, id string) error {
-	tx, err := db.Begin()
+func DecrementPackageDelivery(database *sql.DB, id string) error {
+	tx, err := database.Begin()
 	if err != nil {
 		return err
 	}
@@ -255,12 +265,11 @@ func DecrementPackageDelivery(db *sql.DB, id string) error {
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 
 	if !currentExpected.After(today) {
-		return nil // Floor boundary hit, return cleanly
+		return nil
 	}
 
 	newExpected := currentExpected.AddDate(0, 0, -1)
-	query := `UPDATE packages SET expected_delivery_date = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;`
-	if _, err := tx.Exec(query, newExpected.Format("2006-01-02"), id); err != nil {
+	if _, err := tx.Exec(`UPDATE packages SET expected_delivery_date = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;`, newExpected.Format("2006-01-02"), id); err != nil {
 		return err
 	}
 

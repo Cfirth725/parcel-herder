@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS packages (
     tracking_number TEXT NOT NULL,
     box_sequence INTEGER DEFAULT 1,
     carrier TEXT NOT NULL,
+    item_label TEXT DEFAULT '',
     last_status TEXT NOT NULL,
     location_state TEXT NOT NULL,
     expected_delivery_date TEXT,
