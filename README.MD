@@ -1,47 +1,46 @@
 # 📦 Parcel Herder
 
-A lightweight, concurrent logistics background daemon and dashboard built in Go. `parcel-herder` runs locally on a home lab node, scraping inbound shipping notifications via secure real-time IMAP streams, managing carrier telemetry with an internal SQLite engine, and providing an elegant single-pane-of-glass dashboard view for pending deliveries and smart locker pickup tokens.
+A lightweight, concurrent logistics background daemon and dashboard built in Go 1.27. `parcel-herder` runs locally on a home lab node, scraping inbound shipping notifications via secure real-time IMAP IDLE streams, managing carrier telemetry with a pure-Go SQLite engine, providing a single-pane-of-glass dashboard view for pending deliveries and smart locker pickup tokens, and serving a JSON kiosk feed for Waypoint.
 
 ## ✨ Key Architectural Features
-- **Real-Time IMAP IDLE Streaming:** Rejects resource-heavy periodic polling in favor of persistent, event-driven socket listening. Instantly captures incoming logistics alerts with minimal network overhead.
-- **Multi-Tenant State Management:** Engineered with an asynchronous, multi-tenant execution model. Spins up independent background worker goroutines per configured email account, dynamically skipping unconfigured slots to ensure clean logs.
-- **Cryptographic Blind Indexing:** Enforces a DevSecOps-first approach by storing SHA-256 hashes of incoming emails, keeping raw personal identities completely off the physical disk layout.
-- **Fail-Fast Configuration Infrastructure:** Enforces strict environment boundaries at initialization, crashing defensively with explicit log alerts if network parameters, port bindings, or security credentials are missing.
-- **Conditional Upsert Ingestion:** Distinguishes between standard tracking barcodes (deduplicated automatically on conflict) and platform-encrypted shipments (appended sequentially as actionable alerts).
+- **Real-Time IMAP IDLE Streaming:** Rejects resource-heavy periodic polling in favor of persistent, event-driven socket listening on the isolated `Logistics` mailbox folder.
+- **Multi-Tenant State Management:** Spins up independent background worker goroutines per configured email account, dynamically skipping unconfigured slots to ensure clean logs.
+- **Cryptographic Blind Indexing:** Enforces a DevSecOps-first approach by storing SHA-256 hashes of incoming emails, keeping raw personal identities completely off disk.
+- **Pure-Go SQLite & Auto-Migrations:** Built on `modernc.org/sqlite` (`CGO_ENABLED=0`) with WAL mode, busy timeouts, graceful shutdown checkpoints, and non-destructive schema migrations.
+- **MIME & HTML-Safe Carrier Extraction:** Unfolds quoted-printable soft breaks, strips HTML tags and retail order IDs (`111-1234567-1234567`), verifies UPS Mod-10 checksums, and requires carrier-anchored context before matching FedEx or DHL tracking numbers.
+- **Optional Shipment Labeling:** Lets you tag any tracked or manual package with a custom note (e.g., gifts or mystery boxes) directly from the dashboard and surfaces those labels in the Waypoint kiosk feed.
 - **Locker Token Consolidation & Atomic Cascades:** Pins a unified master locker key console at the top of the viewport. Deactivating the master code triggers an atomic database transaction that automatically archive-sweeps all unverified locker shortfall packages simultaneously.
-- **Smart Link Resolver:** Computes dynamic, native deep-links client-side for **USPS, FedEx, UPS, DHL, and OSM Worldwide**, completely leapfrogging commercial email marketing redirect servers to preserve privacy.
-- **Urgency-Driven UI Filtering:** Leverages an internal SQLite temporal state evaluation machine to automatically highlight and pin items marked `ARRIVING TODAY` or flag stale rows for manual review.
-- **Outbound Webhook Alerting:** Dispatches rich Discord embed notifications via non-blocking HTTP workers upon package arrival, decoupled from core ingestion loops with database-backed alert deduplication.
-- **Lightweight High-Contrast Presentation:** Rejects bloated front-end frameworks in favor of semantic HTML5, native CSS variables, and a distraction-free dark mode theme optimized for local terminal dashboards.
-- **Structured DevOps Telemetry:** Built with consistent, scannable log tokens (`[INIT]`, `[SECURE]`, `[IDLE]`, `[REALTIME]`, `[SERVER]`, `[WEBHOOK]`, `[OK]`, `[ERROR]`, `[SHUTDOWN]`) for clean, production-grade terminal visibility.
-- **Graceful Shutdown Fallbacks:** Intercepts system interruption signals (`Ctrl+C` / `SIGTERM`) via native channels, executing an explicit database `wal_checkpoint(TRUNCATE)` to cleanly flush memory-mapped journals back to disk before connection severance.
-- **Asynchronous Data Lifecycles:** Runs dedicated background workers using native channel tickers to manage internal disk optimization and state auditing without blocking main server processing loops.
+- **Smart Link Resolver:** Computes dynamic, native deep-links client-side for **USPS, FedEx, UPS, DHL, and OSM Worldwide**, leapfrogging commercial email marketing redirect servers.
+- **Outbound Webhook Alerting:** Dispatches rich Discord embed notifications via non-blocking HTTP workers upon package arrival or new locker PINs, with database-backed alert deduplication and 429 rate-limit backoff.
+- **Headless Kiosk API (`Waypoint` Integration):** Exposes an unauthenticated `/health` probe and an `X-API-Key`-guarded `GET /api/v1/packages/household` endpoint returning active shipments and active locker PINs.
 
 ## 🛠️ Project File Layout
 ```text
 ├── cmd/
-│   └── main.go                 # App entry point, dynamic IMAP IDLE routine setup, background workers, & server init
+│   └── main.go                 # App entry point, native -healthcheck flag, IMAP IDLE workers, & server init
 ├── internal/
 │   ├── db/
-│   │   ├── db.go               # Thread-safe SQLite atomic transaction routines targets
+│   │   ├── db.go               # Pure-Go SQLite atomic transactions, migrations, & WAL configuration
 │   │   └── schema.sql          # Normalized multi-table schemas (accounts, packages, locker_status)
 │   ├── notifier/
-│   │   └── discord.go          # Non-blocking Discord webhook client, rich embed builder, & rate-limit backoff
+│   │   ├── discord.go          # Non-blocking Discord webhook client, rich embed builder, & rate-limit backoff
+│   │   └── discord_test.go     # Table-driven webhook & 429 retry unit tests
 │   ├── parser/
-│   │   └── parser.go           # Compile-once regex logistics telemetry engine & closed-system bypass filters
+│   │   ├── parser.go           # MIME/HTML-sanitized regex logistics engine & closed-system bypass filters
+│   │   └── parser_test.go      # Table-driven carrier, locker PIN, and false-positive regression tests
 │   ├── scraper/
 │   │   └── scraper.go          # Secure TLS IMAP client & continuous IDLE streaming socket loops
 │   └── server/
-│       └── server.go           # HTTP routing engine, action handlers, background tickers, & data auditing
+│       └── server.go           # HTTP routing engine, item label handlers, REST API, & background tickers
 ├── web/
 │   ├── static/
 │   │   └── style.css           # High-contrast palette variables & grid layout rules
 │   └── templates/
-│       └── dashboard.html      # Responsive template with master locker console & package streams
+│       └── dashboard.html      # Responsive template with master locker console, item notes, & package streams
 ├── .dockerignore               # Shields local test DBs and environment secrets from image layers
-├── .env                        # Local environment credentials (gitignored)
+├── .env.example                # Sanitized environment template
 ├── docker-compose.yml          # Production Compose wrapper with volumes, dynamic port mapping, and healthchecks
-├── Dockerfile                  # Ultra-slim, multi-stage Go 1.24 image build blueprint built on Alpine Linux
+├── Dockerfile                  # Multi-stage Go 1.27 CGO-free Alpine image build blueprint
 └── go.mod
 ```
 
@@ -81,11 +80,11 @@ A lightweight, concurrent logistics background daemon and dashboard built in Go.
 - [x] Upgrade the polling engine to use IMAP IDLE connection sockets for near-zero-latency ingestion.
 
 ### Phase 6: Home Lab Containerization
-- [x] Architect a high-performance multi-stage `Dockerfile` pinning Go 1.24 on Alpine Linux.
-- [x] Leverage aggressive caching layers to bypass massive module downloads on rebuild.
+- [x] Architect a multi-stage `Dockerfile` pinning Go 1.27 on Alpine Linux with `CGO_ENABLED=0`.
+- [x] Leverage aggressive caching layers to bypass module downloads on rebuild.
 - [x] Strip debug vectors and tracking tables using link-editor optimization flags (`-ldflags "-s -w"`).
 - [x] Draft a production `docker-compose.yml` blueprint allowing single-file deployment via `.env`.
-- [x] Implement localized `healthcheck` testing utilizing native network monitoring tools inside the runtime shell.
+- [x] Implement native `-healthcheck` binary probes for zero-dependency container health checks.
 
 ### Phase 7: Outbound Event Alerting & Discord Integration
 - [x] Extend `.env` initialization to ingest optional `DISCORD_WEBHOOK_URL` and `DISCORD_USER_ID` ping targets while degrading gracefully when unconfigured.
@@ -93,3 +92,14 @@ A lightweight, concurrent logistics background daemon and dashboard built in Go.
 - [x] Architect `internal/notifier/discord.go` with structured embed payloads (carrier badge, native tracking deep-link, locker PIN highlight, and arrival status).
 - [x] Wire non-blocking webhook dispatch into inbound IMAP delivery confirmations and new locker pickup PIN events in `scraper.go`.
 - [x] Implement HTTP 429 `Retry-After` rate-limit backoff handling and `[WEBHOOK]` structured telemetry logging.
+
+### Phase 8: Pure-Go SQLite, Parser Hardening & Waypoint Kiosk API
+- [x] Migrate database layer from CGO `mattn/go-sqlite3` to pure-Go `modernc.org/sqlite` with automated schema migrations.
+- [x] Harden `parser.go` against HTML/MIME artifacts, retail order IDs, and false-positive FedEx/DHL digit collisions with table-driven regression tests.
+- [x] Add optional `item_label` notes to package cards and the manual add sidebar (`POST /package/label`).
+- [x] Expose unauthenticated `GET /health` and `X-API-Key`-protected `GET /api/v1/packages/household` endpoints for Waypoint integration.
+
+### Phase 9: Rich Notifications, Kiosk Actions & SQLite Compaction
+- [ ] **Item-Label Enriched Discord Embeds:** Surface custom `item_label` notes inside Discord delivery notifications when a labeled shipment transitions to `Delivered`.
+- [ ] **Two-Way Waypoint Kiosk Actions:** Add `X-API-Key`-protected `POST /api/v1/packages/{id}/archive` and `POST /api/v1/locker/clear` endpoints so packages and locker PINs can be cleared directly from the Fire HD 10 kiosk.
+- [ ] **Post-Purge SQLite Compaction (`VACUUM`):** Run `VACUUM;` and `PRAGMA optimize;` inside the 12-hour archiving sweep whenever stale rows are deleted so SQLite reclaims freed pages on disk automatically.
