@@ -1,7 +1,9 @@
 package main
 
 import (
+	"flag"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -23,6 +25,21 @@ type TargetAccount struct {
 // main initializes application components, schedules background tickers,
 // provisions configured accounts, and mounts real-time IMAP stream workers.
 func main() {
+	healthcheck := flag.Bool("healthcheck", false, "Run local HTTP health probe and exit")
+	flag.Parse()
+	if *healthcheck {
+		port := os.Getenv("PORT")
+		if port == "" {
+			port = "8080"
+		}
+		client := &http.Client{Timeout: 3 * time.Second}
+		resp, err := client.Get("http://127.0.0.1:" + port + "/health")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	if err := godotenv.Load(); err != nil {
 		log.Println("[WARN] No .env file found, defaulting to system environment variables")
 	}
