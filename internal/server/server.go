@@ -181,6 +181,55 @@ func (s *Server) HouseholdPackagesAPIHandler(w http.ResponseWriter, r *http.Requ
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+// clearMasterLocker runs the atomic transaction to deactivate active locker PINs
+// and cascade-archive any unverified building-locker shortfall packages.
+func (s *Server) clearMasterLocker() (int64, error) {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec("UPDATE locker_status SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE is_active = 1"); err != nil {
+		return 0, err
+	}
+
+	res, err := tx.Exec("UPDATE packages SET package_state = 3, updated_at = CURRENT_TIMESTAMP WHERE package_state = 2")
+	if err != nil {
+		return 0, err
+	}
+
+	rowsAffected, _ := res.RowsAffected()
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+
+	return rowsAffected, nil
+}
+
+// ClearLockerAPIHandler handles authenticated POST /api/v1/locker/clear requests from Waypoint.
+func (s *Server) ClearLockerAPIHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	rowsAffected, err := s.clearMasterLocker()
+	if err != nil {
+		log.Printf("[ERROR] API failed to clear locker code: %v", err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"status":"error","message":"failed to clear locker code"}`))
+		return
+	}
+
+	log.Printf("[API] Master locker code cleared via Waypoint kiosk. Cascade-archived %d unverified locker packages.", rowsAffected)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"status":"ok","locker_code":""}`))
+}
+
 // DashboardHandler pulls active logistics telemetry and executes the high-contrast dashboard layout.
 func (s *Server) DashboardHandler(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
@@ -263,6 +312,7 @@ func (s *Server) DashboardHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Start(port string) {
 	http.HandleFunc("/health", s.HealthHandler)
 	http.HandleFunc("/api/v1/packages/household", apiKeyAuth(s.HouseholdPackagesAPIHandler))
+	http.HandleFunc("/api/v1/locker/clear", apiKeyAuth(s.ClearLockerAPIHandler))
 
 	http.HandleFunc("/", s.DashboardHandler)
 	http.HandleFunc("/locker/clear", s.LockerClearHandler)
@@ -331,36 +381,14 @@ func (s *Server) LockerClearHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, err := s.DB.Begin()
+	rowsAffected, err := s.clearMasterLocker()
 	if err != nil {
-		log.Printf("[ERROR] Failed to start locker clearance transaction: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-	defer tx.Rollback()
-
-	if _, err := tx.Exec("UPDATE locker_status SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE account_id = 1 AND is_active = 1"); err != nil {
-		log.Printf("[ERROR] Transaction failed during locker status update: %v", err)
+		log.Printf("[ERROR] Failed to clear locker code: %v", err)
 		http.Error(w, "Database Update Failure", http.StatusInternalServerError)
 		return
 	}
 
-	res, err := tx.Exec("UPDATE packages SET package_state = 3, updated_at = CURRENT_TIMESTAMP WHERE package_state = 2")
-	if err != nil {
-		log.Printf("[ERROR] Transaction failed during cascade package archive: %v", err)
-		http.Error(w, "Database Update Failure", http.StatusInternalServerError)
-		return
-	}
-
-	rowsAffected, _ := res.RowsAffected()
-
-	if err := tx.Commit(); err != nil {
-		log.Printf("[ERROR] Failed to commit locker clearance transaction: %v", err)
-		http.Error(w, "Database Commit Failure", http.StatusInternalServerError)
-		return
-	}
-
-	log.Printf("[OK] Account 1 master locker code manually deactivated. Cascade-archived %d unverified locker packages.", rowsAffected)
+	log.Printf("[OK] Master locker code manually deactivated. Cascade-archived %d unverified locker packages.", rowsAffected)
 
 	w.Header().Set("Location", "/")
 	w.WriteHeader(http.StatusSeeOther)
