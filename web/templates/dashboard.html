@@ -40,14 +40,16 @@
 
             <div class="matrix-grid">
                 {{ range .Packages }}
-                    <div class="matrix-card {{ .UrgencyClass }} {{ if eq .PackageState 2 }}locker-alert{{ end }} {{ if eq .TrackingNumber "MANUAL_ACTION_REQUIRED" }}action-required{{ end }}">
+                    <div class="matrix-card {{ .UrgencyClass }} {{ if eq .Status "Delivered" }}delivered{{ end }} {{ if eq .PackageState 2 }}locker-alert{{ end }} {{ if eq .TrackingNumber "MANUAL_ACTION_REQUIRED" }}action-required{{ end }}">
                         <div class="card-header">
                             <span class="carrier-label">{{ .Carrier }}</span>
                             <span class="timestamp">{{ .CreatedAt }}</span>
                         </div>
                         
                         <div class="card-body">
-                            {{ if eq .UrgencyClass "urgency-today" }}
+                            {{ if eq .Status "Delivered" }}
+                                <div class="trajectory-badge delivered-indicator">✅ DELIVERED — READY FOR PICKUP</div>
+                            {{ else if eq .UrgencyClass "urgency-today" }}
                                 <div class="trajectory-badge blink-indicator">🚚 ARRIVING TODAY</div>
                             {{ else if eq .UrgencyClass "urgency-stale" }}
                                 <div class="trajectory-badge stale-indicator">⚠️ REVIEW DELAY</div>
