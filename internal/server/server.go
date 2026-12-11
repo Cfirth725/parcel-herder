@@ -4,11 +4,13 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"html"
 	"html/template"
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +28,7 @@ type PackageView struct {
 	TrackingNumber       string
 	Carrier              string
 	ItemLabel            string
+	Status               string
 	CreatedAt            string
 	TrackingURL          string
 	ExpectedDeliveryDate string
@@ -230,6 +233,47 @@ func (s *Server) ClearLockerAPIHandler(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(`{"status":"ok","locker_code":""}`))
 }
 
+// ArchivePackageAPIHandler handles authenticated POST /api/v1/packages/{id}/archive requests from Waypoint.
+func (s *Server) ArchivePackageAPIHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	id, err := strconv.Atoi(strings.TrimSpace(r.PathValue("id")))
+	if err != nil || id <= 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"status":"error","message":"invalid package id"}`))
+		return
+	}
+
+	res, err := s.DB.Exec(`
+		UPDATE packages
+		SET package_state = 3, is_active = 0, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND package_state != 3`, id)
+	if err != nil {
+		log.Printf("[ERROR] API failed to archive package %d: %v", id, err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"status":"error","message":"failed to archive package"}`))
+		return
+	}
+
+	rowsAffected, _ := res.RowsAffected()
+	if rowsAffected == 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"status":"error","message":"package not found or already archived"}`))
+		return
+	}
+
+	log.Printf("[API] Package ID %d archived (package_state = 3) via Waypoint kiosk.", id)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, `{"status":"ok","id":%d}`, id)
+}
+
 // DashboardHandler pulls active logistics telemetry and executes the high-contrast dashboard layout.
 func (s *Server) DashboardHandler(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
@@ -250,6 +294,7 @@ func (s *Server) DashboardHandler(w http.ResponseWriter, r *http.Request) {
 			tracking_number, 
 			carrier, 
 			COALESCE(item_label, ''),
+			COALESCE(last_status, 'In Transit'),
 			datetime(updated_at, 'localtime'), 
 			COALESCE(expected_delivery_date, ''), 
 			package_state 
@@ -275,7 +320,7 @@ func (s *Server) DashboardHandler(w http.ResponseWriter, r *http.Request) {
 
 	for rows.Next() {
 		var p PackageView
-		err := rows.Scan(&p.ID, &p.TrackingNumber, &p.Carrier, &p.ItemLabel, &p.CreatedAt, &p.ExpectedDeliveryDate, &p.PackageState)
+		err := rows.Scan(&p.ID, &p.TrackingNumber, &p.Carrier, &p.ItemLabel, &p.Status, &p.CreatedAt, &p.ExpectedDeliveryDate, &p.PackageState)
 		if err != nil {
 			log.Printf("[ERROR] Row scanning failure: %v", err)
 			continue
@@ -312,6 +357,7 @@ func (s *Server) DashboardHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Start(port string) {
 	http.HandleFunc("/health", s.HealthHandler)
 	http.HandleFunc("/api/v1/packages/household", apiKeyAuth(s.HouseholdPackagesAPIHandler))
+	http.HandleFunc("POST /api/v1/packages/{id}/archive", apiKeyAuth(s.ArchivePackageAPIHandler))
 	http.HandleFunc("/api/v1/locker/clear", apiKeyAuth(s.ClearLockerAPIHandler))
 
 	http.HandleFunc("/", s.DashboardHandler)
@@ -531,15 +577,32 @@ func (s *Server) ManualAddPackageHandler(w http.ResponseWriter, r *http.Request)
 func (s *Server) StartArchivingCron(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 
+	autoArchiveHours := 36
+	if raw := strings.TrimSpace(os.Getenv("DELIVERED_AUTO_ARCHIVE_HOURS")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			autoArchiveHours = parsed
+		}
+	}
+	cutoff := fmt.Sprintf("-%d hours", autoArchiveHours)
+
 	go func() {
-		log.Printf("[INIT] Automated Package Archiving Cron activated (Interval: %v)", interval)
+		log.Printf("[INIT] Automated Package Archiving Cron activated (Interval: %v, Delivered TTL: %dh)", interval, autoArchiveHours)
 		for range ticker.C {
-			query := `
+			if autoRes, err := s.DB.Exec(`
+				UPDATE packages
+				SET package_state = 3, is_active = 0, updated_at = CURRENT_TIMESTAMP
+				WHERE package_state != 3
+				  AND LOWER(last_status) = 'delivered'
+				  AND updated_at < datetime('now', ?)`, cutoff); err != nil {
+				log.Printf("[ERROR] Auto-archive delivered sweep failed: %v", err)
+			} else if n, _ := autoRes.RowsAffected(); n > 0 {
+				log.Printf("[OK] Auto-archived %d Delivered packages older than %dh.", n, autoArchiveHours)
+			}
+
+			res, err := s.DB.Exec(`
 				DELETE FROM packages 
 				WHERE package_state = 3 
-				  AND updated_at < datetime('now', '-7 days')`
-
-			res, err := s.DB.Exec(query)
+				  AND updated_at < datetime('now', '-7 days')`)
 			if err != nil {
 				log.Printf("[ERROR] Archiving cron failed during database purge sweep: %v", err)
 				continue
