@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/hex"
+	"fmt"
 	"html"
 	"log"
 	"os"
@@ -160,6 +161,8 @@ func InsertOrUpdatePackage(database *sql.DB, accountID int64, trackingNum, carri
 					carrier = CASE WHEN packages.carrier = '' THEN excluded.carrier ELSE packages.carrier END,
 					last_status = CASE WHEN excluded.last_status = 'Delivered' THEN 'Delivered' ELSE packages.last_status END,
 					location_state = CASE WHEN excluded.last_status = 'Delivered' THEN 'Delivered' ELSE packages.location_state END,
+					package_state = CASE WHEN excluded.last_status = 'Delivered' AND packages.alert_sent = 0 THEN 1 ELSE packages.package_state END,
+					is_active = CASE WHEN excluded.last_status = 'Delivered' AND packages.alert_sent = 0 THEN 1 ELSE packages.is_active END,
 					alert_sent = excluded.alert_sent,
 					updated_at = CURRENT_TIMESTAMP;
 			`
@@ -205,6 +208,35 @@ func UpdatePackageLabel(database *sql.DB, id, rawLabel string) error {
 	}
 	_, err := database.Exec(`UPDATE packages SET item_label = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, clean, id)
 	return err
+}
+
+// ArchivePackage transitions a single shipment to package_state = 3 (Archived)
+// so it is hidden from both the main dashboard and Waypoint's household API feed.
+func ArchivePackage(db *sql.DB, id int) (int64, error) {
+	res, err := db.Exec(`
+		UPDATE packages
+		SET package_state = 3, is_active = 0, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND package_state != 3`, id)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// AutoArchiveStaleDelivered transitions Delivered packages older than maxAge
+// into package_state = 3 so forgotten doorstep deliveries eventually clear.
+func AutoArchiveStaleDelivered(db *sql.DB, maxAge time.Duration) (int64, error) {
+	cutoff := fmt.Sprintf("-%d seconds", int(maxAge.Seconds()))
+	res, err := db.Exec(`
+		UPDATE packages
+		SET package_state = 3, is_active = 0, updated_at = CURRENT_TIMESTAMP
+		WHERE package_state != 3
+		  AND LOWER(last_status) = 'delivered'
+		  AND updated_at < datetime('now', ?)`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // CheckDriverShortfalls verifies if an account holds packages marked delivered to a locker station
