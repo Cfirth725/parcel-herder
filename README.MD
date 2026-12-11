@@ -12,7 +12,8 @@ A lightweight, concurrent logistics background daemon and dashboard built in Go 
 - **Locker Token Consolidation & Atomic Cascades:** Pins a unified master locker key console at the top of the viewport. Deactivating the master code triggers an atomic database transaction that automatically archive-sweeps all unverified locker shortfall packages simultaneously.
 - **Smart Link Resolver:** Computes dynamic, native deep-links client-side for **USPS, FedEx, UPS, DHL, and OSM Worldwide**, leapfrogging commercial email marketing redirect servers.
 - **Outbound Webhook Alerting:** Dispatches rich Discord embed notifications via non-blocking HTTP workers upon package arrival or new locker PINs, with database-backed alert deduplication and 429 rate-limit backoff.
-- **Headless Kiosk API (`Waypoint` Integration):** Exposes an unauthenticated `/health` probe and an `X-API-Key`-guarded `GET /api/v1/packages/household` endpoint returning active shipments and active locker PINs.
+- **Headless Kiosk API (`Waypoint` Integration):** Exposes an unauthenticated `/health` probe alongside `X-API-Key`-guarded endpoints (`GET /api/v1/packages/household`, `POST /api/v1/locker/clear`, and `POST /api/v1/packages/{id}/archive`) for two-way Fire HD 10 kiosk state syncing.
+- **Persistent Delivery Visibility:** Keeps `Delivered` shipments highlighted on both the web dashboard and Waypoint kiosk feed until manually archived (`package_state = 3`) from either interface, before a 12-hour cron sweep purges archived records older than 7 days.
 
 ## 🛠️ Project File Layout
 ```text
@@ -101,5 +102,5 @@ A lightweight, concurrent logistics background daemon and dashboard built in Go 
 
 ### Phase 9: Rich Notifications, Kiosk Actions & SQLite Compaction
 - [ ] **Item-Label Enriched Discord Embeds:** Surface custom `item_label` notes inside Discord delivery notifications when a labeled shipment transitions to `Delivered`.
-- [ ] **Two-Way Waypoint Kiosk Actions:** Add `X-API-Key`-protected `POST /api/v1/packages/{id}/archive` and `POST /api/v1/locker/clear` endpoints so packages and locker PINs can be cleared directly from the Fire HD 10 kiosk.
+- [x] **Two-Way Waypoint Kiosk Actions:** Add `X-API-Key`-protected `POST /api/v1/packages/{id}/archive` and `POST /api/v1/locker/clear` endpoints so packages and locker PINs can be cleared directly from the Fire HD 10 kiosk.
 - [ ] **Post-Purge SQLite Compaction (`VACUUM`):** Run `VACUUM;` and `PRAGMA optimize;` inside the 12-hour archiving sweep whenever stale rows are deleted so SQLite reclaims freed pages on disk automatically.
